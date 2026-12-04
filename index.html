@@ -252,6 +252,8 @@ function convert(s, target) {
 }
 
 /* ================= Metrel .padf parsing ================= */
+// Some instruments/firmware write units as ASCII text ("MOhm", "kOhm", "Ohm") instead of Ω.
+const normUnits = v => v.replace(/(\d\s*[mkMG]?)Ohms?\b/g, '$1Ω');
 function parseMetrel(xmlText, fileName) {
   const doc = new DOMParser().parseFromString(xmlText, 'application/xml');
   if (doc.getElementsByTagName('parsererror').length) throw new Error('Nederīgs XML failā ' + fileName);
@@ -277,7 +279,7 @@ function parseMetrel(xmlText, fileName) {
   for (const so of sos) {
     const oid = txt(so, 'OID');
     for (const m of kids(kid(so, 'Ms'), 'M')) {
-      const rd = (g, it) => kids(kid(m, g), it).map(x => ({ id: x.getAttribute('Id'), v: txt(x, 'V'), s: txt(x, 'S') }));
+      const rd = (g, it) => kids(kid(m, g), it).map(x => ({ id: x.getAttribute('Id'), v: normUnits(txt(x, 'V')), s: txt(x, 'S') }));
       const params = rd('MPs', 'MP'), limits = rd('Ls', 'L'), results = rd('Rs', 'R');
       const p1 = params.find(p => p.id === '1');
       ms.push({
@@ -351,12 +353,15 @@ function effVerdict(key, row) { return row.verdict === 'auto' || !row.verdict ? 
 /* ================= Mapping ================= */
 const KNOWN_MID = {
   '2': { name: 'Spriegums, frekvence, fāžu secība', section: 'none' },
+  '4': { name: 'Izolācijas pretestība', section: 'iso', cols: { loc: ['loc:path', ''], testV: ['MP:4', ''], auto: ['R:9', ''] } }, // MP:11 = pāris (L/N, L/PE, …)
+  '20': { name: 'Zemējuma pretestība', section: 'earth', cols: { loc: ['loc:path', ''], R: ['R:43', ''] } }, // R:44/45 = zondu pretestības
   '314': { name: 'RCD Auto (noplūdstrāvas aizsargslēdzis)', section: 'notes' },
 };
 const midName = mid => (KNOWN_MID[mid] && KNOWN_MID[mid].name) || ('Mērījums MID ' + mid);
 const unitOf = v => { const p = parseVal(v); return p ? p.unit : ''; };
 function suggestMapping(m) {
-  if (KNOWN_MID[m.mid]) return { section: KNOWN_MID[m.mid].section, cols: {}, confirmed: true };
+  const K = KNOWN_MID[m.mid];
+  if (K) return { section: K.section, cols: JSON.parse(JSON.stringify(K.cols || {})), confirmed: true };
   const all = [...m.results.map(x => ({ ref: 'R:' + x.id, v: x.v })), ...m.params.map(x => ({ ref: 'MP:' + x.id, v: x.v })), ...m.limits.map(x => ({ ref: 'L:' + x.id, v: x.v }))].filter(x => x.v);
   const R = all.filter(x => x.ref.startsWith('R:'));
   const first = (arr, f) => { const x = arr.find(f); return x ? x.ref : ''; };
@@ -375,7 +380,7 @@ function suggestMapping(m) {
 }
 function pairFromParams(m) {
   for (const x of [...m.params, ...m.limits]) {
-    const n = String(x.v).toUpperCase().replace(/[\s\-–—]/g, '');
+    const n = String(x.v).toUpperCase().replace(/[\s\-–—\/]/g, '');
     if (PAIRS.includes(n)) return n;
     if (n === 'LPE') return 'L1PE';
     if (n === 'LN') return 'L1N';
@@ -490,7 +495,8 @@ async function importFiles(fileList) {
   // measurement dates -> climate rows
   const dates = [...new Set(state.measurements.filter(hasResults).map(m => (m.date || '').split(' ')[0]).filter(Boolean))];
   for (const d of dates) if (!state.climate.some(c => c.date === d)) state.climate.push({ date: d, temp: '', hum: '' });
-  for (const m of state.measurements) if (hasResults(m) && !mappings[m.mid]) mappings[m.mid] = suggestMapping(m);
+  // re-suggest also stale unconfirmed 'none' suggestions (e.g. made before a parser fix)
+  for (const m of state.measurements) if (hasResults(m) && (!mappings[m.mid] || (!mappings[m.mid].confirmed && (mappings[m.mid].section === 'none' || KNOWN_MID[m.mid])))) mappings[m.mid] = suggestMapping(m);
   LS.set('p6-mappings', mappings);
   if (added) applyMappings(true);
   save(); renderAll();
